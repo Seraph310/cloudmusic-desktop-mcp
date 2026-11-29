@@ -57,7 +57,7 @@ Restart the MCP host after changing its configuration.
 
 | Tool | Purpose |
 | --- | --- |
-| `get_netease_status` | Check the configured executable and running state |
+| `get_netease_status` | Check the executable, running state, and available client capabilities |
 | `launch_netease_music` | Start the official desktop client |
 | `search_music` | Search songs or playlists without playing |
 | `search_and_play` | Search and play an unambiguous match |
@@ -81,10 +81,42 @@ shortcuts inside NetEase Cloud Music.
 
 The advanced stateful tools require Cloud Music to be launched with the local
 control channel. If `get_netease_status` reports
-`queue_control_ready: false`, close Cloud Music once and call
+`control_channel_ready: false`, close Cloud Music once and call
 `launch_netease_music`. The MCP starts it with the channel bound to
 `127.0.0.1` on port `9223`. Set `CLOUDMUSIC_CDP_PORT` in the MCP environment to
 choose another local port.
+
+### Client compatibility in 0.2.1
+
+NetEase updates can change internal module numbers and export names. Version
+0.2.1 discovers the initialized player-state interface and the export for
+`/api/cloudsearch/pc` instead of depending on fixed module IDs. It checks
+candidate client pages to avoid selecting a lyrics or mini-player window when
+the main player's state is available. Discovery inspects already-loaded
+modules without issuing search requests or dispatching player actions; missing
+or ambiguous matches remain unavailable.
+
+`get_netease_status` reports these capabilities separately:
+
+| Field | What `true` means |
+| --- | --- |
+| `control_channel_ready` | A local Cloud Music page can be inspected through the control channel |
+| `queue_control_ready` | A compatible initialized player-state and dispatch interface was found |
+| `client_search_ready` | The desktop client's search export was identified |
+
+A reachable channel alone does not prove that queue or search integration is
+compatible. If the channel is ready but a capability is false, allow the client
+to finish loading and check again. The `compatibility` and `diagnostic` fields
+provide details if it remains unavailable. Capability discovery also does not
+guarantee that every internal action remains unchanged in a future release.
+
+Search prefers the desktop client's API. Anonymous HTTPS search is a
+best-effort fallback with only anonymously visible results, so tracks available
+in the signed-in client may be missing. NetEase may also return an API error or
+an encrypted response that this server cannot use. If client search is
+unavailable, anonymous search is not guaranteed to work; enabling the local
+control channel and checking `client_search_ready` is the recommended first
+step.
 
 Playback modes are `order`, `list_loop`, `single_loop`, and `shuffle`.
 `set_netease_volume` changes only Cloud Music's own volume, not Windows master
@@ -97,10 +129,18 @@ Desktop-lyrics themes are `netease_red`, `sunset`, `cute_pink`, `sky_blue`,
 ## Tested environment
 
 - Windows 11 64-bit, build `26200`.
-- NetEase Cloud Music desktop client `3.1.24.204791`.
 - Python `3.11.5`.
 
-Other recent Windows client versions may work but have not yet been verified.
+| NetEase Windows client | Verification for 0.2.1 |
+| --- | --- |
+| `3.1.24.204791` | Live status, queue reads, and desktop-client search passed |
+| `3.1.44.205670` x64 | Live capability discovery, queue reads, song/playlist search, and temporary volume, play-mode, and lyric-visibility changes passed |
+
+On `3.1.44.205670`, the existing queue order, current track, volume, and playback
+mode survived the upgrade. Temporary settings changes were restored and the
+final state matched the initial state. Queue replacement, clearing, and
+insertion were not live-tested on this version. Other client versions and
+actions beyond those listed above have not been verified.
 
 ## Safety choices
 
@@ -112,9 +152,9 @@ Other recent Windows client versions may work but have not yet been verified.
 - Does not kill or restart an existing Cloud Music process.
 - Opens only allowlisted `orpheus://` commands built from numeric result IDs.
 
-The queue integration uses internal actions in the tested official client
-version. A future NetEase update may rename them; use
-`queue_control_ready` and the returned state to diagnose compatibility.
+The queue integration uses internal client actions. A future NetEase update may
+rename them; use the capability flags and returned state to diagnose
+compatibility.
 
 ## Optional hardware companion
 
@@ -137,6 +177,21 @@ into the MCP.
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+The Python suite covers core behavior, page selection, capability reporting,
+and connection failures using mocks. When Node.js is available on `PATH`, the
+same command also runs the JavaScript runtime-discovery tests against synthetic
+clients, including renumbered modules, renamed exports, and missing or
+ambiguous capabilities. Those tests are skipped when Node.js is unavailable;
+Node.js is not required to run the MCP server. Unit tests do not launch the
+desktop client and do not replace live-version validation.
+
+## Acknowledgements
+
+Thanks to [zhuobichen](https://github.com/zhuobichen) for documenting the
+module-number compatibility failure on NetEase Cloud Music `3.1.41.205529`
+and the limits of anonymous search in their
+[compatibility report](https://github.com/zhuobichen/zhaowen-mcp/blob/main/cloudmusic-desktop-mcp/VENDOR-NOTES.md).
 
 ## Credits
 
