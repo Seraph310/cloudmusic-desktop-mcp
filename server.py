@@ -16,6 +16,7 @@ from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 import websocket
+from cloudmusic_runtime import RUNTIME_SCRIPT as _RUNTIME_SCRIPT
 
 
 SEARCH_ENDPOINT = "https://music.163.com/api/search/get/web"
@@ -240,18 +241,42 @@ def _cdp_target() -> dict:
             "Close the client, then call launch_netease_music so it starts with "
             "queue and play-mode support enabled."
         ) from exc
-    for target in targets:
-        if target.get("type") == "page" and str(target.get("url", "")).startswith("orpheus://"):
+    pages = [target for target in targets if target.get("type") == "page"
+             and str(target.get("url", "")).startswith("orpheus://")]
+    if not pages:
+        raise RuntimeError("Could not find the NetEase Cloud Music page control target")
+    # The lyrics/mini-player renderer may appear before the main application.
+    fallback = None
+    for target in pages:
+        try:
+            capabilities = _cdp_send(target, _RUNTIME_SCRIPT)
+        except RuntimeError:
+            continue
+        if isinstance(capabilities, dict) and capabilities.get("store_ready"):
             return target
-    raise RuntimeError("Could not find the NetEase Cloud Music page control target")
+        if fallback is None:
+            fallback = target
+        if isinstance(capabilities, dict) and capabilities.get("search_ready"):
+            fallback = target
+    if fallback is not None:
+        return fallback
+    raise RuntimeError("NetEase client pages could not be inspected; the client may still be loading")
 
 
-def _cdp_evaluate(expression: str, await_promise: bool = False):
-    target = _cdp_target()
+def _cdp_send(target: dict, expression: str, await_promise: bool = False):
+    address = urllib.parse.urlparse(target.get("webSocketDebuggerUrl", ""))
+    if (address.scheme != "ws" or address.hostname not in {"127.0.0.1", "localhost", "::1"}
+            or address.port != _cdp_port()):
+        raise RuntimeError("Refusing a non-local NetEase control channel")
     with _CDP_LOCK:
-        connection = websocket.create_connection(
-            target["webSocketDebuggerUrl"], timeout=20, suppress_origin=True
-        )
+        timeout = 20 if await_promise else 3
+        deadline = time.monotonic() + timeout
+        try:
+            connection = websocket.create_connection(
+                target["webSocketDebuggerUrl"], timeout=timeout, suppress_origin=True
+            )
+        except (OSError, websocket.WebSocketException) as exc:
+            raise RuntimeError("Could not connect to the NetEase client page") from exc
         try:
             connection.send(json.dumps({
                 "id": 1,
@@ -263,9 +288,15 @@ def _cdp_evaluate(expression: str, await_promise: bool = False):
                 },
             }))
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("NetEase client control request timed out")
+                connection.settimeout(remaining)
                 message = json.loads(connection.recv())
                 if message.get("id") != 1:
                     continue
+                if message.get("error"):
+                    raise RuntimeError("NetEase control protocol returned an error")
                 result = message.get("result") or {}
                 if result.get("exceptionDetails"):
                     detail = result["exceptionDetails"]
@@ -276,21 +307,31 @@ def _cdp_evaluate(expression: str, await_promise: bool = False):
                     )
                     raise RuntimeError(f"NetEase client control failed: {description}")
                 return (result.get("result") or {}).get("value")
+        except (OSError, websocket.WebSocketException, ValueError) as exc:
+            raise RuntimeError("NetEase client control connection failed or timed out") from exc
         finally:
             connection.close()
 
 
-def _ensure_client_runtime() -> None:
-    _cdp_evaluate(
-        "webpackJsonp.push([[987660],{987660:function(module,exports,require){"
-        "window.__gpt_cm_require__=require;}},[[987660]]]);true"
-    )
+def _cdp_evaluate(expression: str, await_promise: bool = False):
+    return _cdp_send(_cdp_target(), expression, await_promise)
+
+
+def _ensure_client_runtime(require_store: bool = True) -> dict:
+    capabilities = _cdp_evaluate(_RUNTIME_SCRIPT)
+    if not isinstance(capabilities, dict):
+        raise RuntimeError("The NetEase client returned an invalid compatibility probe")
+    if require_store and not capabilities.get("store_ready"):
+        raise RuntimeError(capabilities.get("error", "Client queue control is unavailable"))
+    return capabilities
 
 
 def _search_via_client(
     query: str, kind: Literal["song", "playlist"], limit: int
 ) -> list[dict]:
-    _ensure_client_runtime()
+    capabilities = _ensure_client_runtime(require_store=False)
+    if not capabilities.get("search_ready"):
+        raise RuntimeError(capabilities.get("search_error", "Client search is unavailable"))
     params = {
         "s": query,
         "type": 1 if kind == "song" else 1000,
@@ -299,12 +340,13 @@ def _search_via_client(
         "limit": limit,
     }
     payload = _cdp_evaluate(
-        f"__gpt_cm_require__(14).V({json.dumps(params, ensure_ascii=False)})",
+        f"window.__cm_bridge__.search({json.dumps(params, ensure_ascii=False)})",
         await_promise=True,
     )
-    result = (payload or {}).get("result") or {}
-    if not isinstance(result, dict):
+    if (not isinstance(payload, dict) or payload.get("code") != 200
+            or not isinstance(payload.get("result"), dict)):
         raise RuntimeError("The desktop client returned an invalid search response")
+    result = payload["result"]
 
     if kind == "song":
         items = result.get("songs") or []
@@ -336,7 +378,7 @@ def _search_via_client(
 def _client_state() -> dict:
     _ensure_client_runtime()
     return _cdp_evaluate(
-        "(()=>{const s=__gpt_cm_require__(12).a.getStore();"
+        "(()=>{const s=window.__cm_bridge__.store.getStore();"
         "return {mode:s.playing.playingMode,status:s.playing.playingState,"
         "volumePercent:Math.round(Number(s.playing.playingVolume||0)*100),"
         "desktopLyricsVisible:Boolean(s.setting.showLyric),"
@@ -412,7 +454,7 @@ def _set_queue(
     serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     _ensure_client_runtime()
     _cdp_evaluate(
-        "(async()=>{const d=__gpt_cm_require__(12).a.getDispatch();"
+        "(async()=>{const d=window.__cm_bridge__.store.getDispatch();"
         f"await d({{type:{json.dumps(action_type)},payload:{serialized}}});return true}})()",
         await_promise=True,
     )
@@ -468,15 +510,25 @@ def _open_play_url(play_url: str) -> None:
 def get_netease_status() -> dict:
     """Check the configured NetEase Cloud Music path and whether it is running."""
     executable = _cloudmusic_exe()
+    capabilities = {}
+    error = None
+    control_channel_ready = False
     try:
-        control_channel_ready = bool(_cdp_target())
-    except RuntimeError:
-        control_channel_ready = False
+        target = _cdp_target()
+        control_channel_ready = True
+        capabilities = _cdp_send(target, _RUNTIME_SCRIPT) or {}
+        error = capabilities.get("error")
+    except RuntimeError as exc:
+        error = str(exc)
     return {
         "configured_path": str(executable),
         "executable_exists": executable.is_file(),
         "running": _is_cloudmusic_running(),
-        "queue_control_ready": control_channel_ready,
+        "control_channel_ready": control_channel_ready,
+        "queue_control_ready": bool(capabilities.get("store_ready")),
+        "client_search_ready": bool(capabilities.get("search_ready")),
+        "compatibility": capabilities,
+        "diagnostic": error,
         "privacy": "No account data, cookies, history, or private files are read.",
     }
 
@@ -498,15 +550,21 @@ def launch_netease_music() -> dict:
             "success": True,
             "message": "NetEase Cloud Music is opening with queue control enabled.",
         }
-    try:
-        _cdp_target()
+    status = get_netease_status()
+    if status["queue_control_ready"]:
         message = "NetEase Cloud Music is already running with queue control enabled."
-    except RuntimeError:
+    elif status["control_channel_ready"]:
+        message = (
+            "NetEase Cloud Music is running, but its internal player interface is "
+            "not compatible or is still loading. Check get_netease_status for details."
+        )
+    else:
         message = (
             "NetEase Cloud Music is already running, but queue control is unavailable. "
             "Close it once, then call launch_netease_music again."
         )
-    return {"success": True, "message": message}
+    return {"success": True, "queue_control_ready": status["queue_control_ready"],
+            "message": message}
 
 
 @mcp.tool()
@@ -594,7 +652,7 @@ def clear_netease_queue() -> dict:
     """Stop playback and clear every item from the official-client queue."""
     _ensure_client_runtime()
     _cdp_evaluate(
-        "(async()=>{const d=__gpt_cm_require__(12).a.getDispatch();"
+        "(async()=>{const d=window.__cm_bridge__.store.getDispatch();"
         "await d({type:'playingList/clearCurPlayingList',payload:{"
         "triggerScene:'playingList'}});return true})()",
         await_promise=True,
@@ -669,7 +727,7 @@ def set_netease_play_mode(
     _ensure_client_runtime()
     internal_mode = PLAY_MODES[mode]
     _cdp_evaluate(
-        "(async()=>{const d=__gpt_cm_require__(12).a.getDispatch();"
+        "(async()=>{const d=window.__cm_bridge__.store.getDispatch();"
         "await d({type:'playing/switchPlayingMode',payload:{"
         f"playingMode:{json.dumps(internal_mode)},triggerScene:'sysTray',"
         "HeartBeatFlage:false}});return true})()",
@@ -687,7 +745,7 @@ def set_netease_volume(percent: int) -> dict:
     _ensure_client_runtime()
     volume = int(percent) / 100
     _cdp_evaluate(
-        "(async()=>{const d=__gpt_cm_require__(12).a.getDispatch();"
+        "(async()=>{const d=window.__cm_bridge__.store.getDispatch();"
         f"await d({{type:'playing/setVolume',payload:{{volume:{volume}}}}});"
         "return true})()",
         await_promise=True,
@@ -705,17 +763,17 @@ def set_desktop_lyrics(visible: bool) -> dict:
     """Explicitly show or hide the official NetEase desktop lyrics window."""
     _ensure_client_runtime()
     current = bool(
-        _cdp_evaluate("Boolean(__gpt_cm_require__(12).a.getStore().setting.showLyric)")
+        _cdp_evaluate("Boolean(window.__cm_bridge__.store.getStore().setting.showLyric)")
     )
     if current != visible:
         _cdp_evaluate(
-            "(async()=>{const d=__gpt_cm_require__(12).a.getDispatch();"
+            "(async()=>{const d=window.__cm_bridge__.store.getDispatch();"
             "await d({type:'async:action/doAction',payload:{"
             "actionId:'switchDesktopLyricShowOrHide',data:{}}});return true})()",
             await_promise=True,
         )
     actual = bool(
-        _cdp_evaluate("Boolean(__gpt_cm_require__(12).a.getStore().setting.showLyric)")
+        _cdp_evaluate("Boolean(window.__cm_bridge__.store.getStore().setting.showLyric)")
     )
     return {"success": actual == visible, "visible": actual}
 
@@ -738,13 +796,13 @@ def set_desktop_lyrics_theme(
     )
     _ensure_client_runtime()
     _cdp_evaluate(
-        "(async()=>{const d=__gpt_cm_require__(12).a.getDispatch();"
+        "(async()=>{const d=window.__cm_bridge__.store.getDispatch();"
         f"await d({{type:'async:action/doAction',payload:{action_payload}}});"
         "return true})()",
         await_promise=True,
     )
     actual_name = _cdp_evaluate(
-        "String(__gpt_cm_require__(12).a.getStore().setting.prein||'')"
+        "String(window.__cm_bridge__.store.getStore().setting.prein||'')"
     )
     return {
         "success": actual_name == expected_name,
